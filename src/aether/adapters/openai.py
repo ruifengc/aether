@@ -9,9 +9,11 @@ import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 from ..contracts import Call, Decision, Summary, ToolDefinition
 from ..errors import ModelError
+from ._chat_stream import read_chat_stream
 
 PROTOCOL_PROMPT = (
     "Choose the next action from the snapshot and follow the application's instructions.\n"
@@ -68,10 +70,17 @@ class Settings:
     provider: str = "openai-compatible"
     reasoning: str | None = None
     thinking: bool | None = None
+    stream: bool = False
+    stream_usage: bool = True
+    max_tokens_field: Literal["max_tokens", "max_completion_tokens"] = "max_tokens"
 
     def __post_init__(self):
         if self.thinking is not None and type(self.thinking) is not bool:
             raise ValueError("thinking must be True, False or None")
+        if type(self.stream) is not bool or type(self.stream_usage) is not bool:
+            raise ValueError("stream and stream_usage must be booleans")
+        if self.max_tokens_field not in ("max_tokens", "max_completion_tokens"):
+            raise ValueError("invalid max_tokens_field")
 
 
 class OpenAIModel:
@@ -123,7 +132,7 @@ class OpenAIModel:
                          {"role": "user", "content": json.dumps(state, ensure_ascii=False)}],
             "tools": [{"type": "function", "function": tool} for tool in tools] + [WAIT_SCHEMA],
             "tool_choice": "auto",
-            "max_tokens": output_tokens,
+            self.settings.max_tokens_field: output_tokens,
         }
         conversation = snapshot.get("conversation_id")
         if self.settings.provider == "tencent" and isinstance(conversation, str) and conversation:
@@ -153,7 +162,11 @@ class OpenAIModel:
                 function = item["function"]
                 if not isinstance(function["name"], str) or not function["name"]:
                     raise ValueError("tool name must be nonempty text")
-                arguments = json.loads(function.get("arguments") or "{}")
+                arguments = function.get("arguments")
+                if isinstance(arguments, str):
+                    arguments = json.loads(arguments or "{}")
+                elif arguments is None:
+                    arguments = {}
                 if not isinstance(arguments, dict):
                     raise ValueError("model tool arguments must be an object")
                 if function["name"] == "await_input":
@@ -176,7 +189,7 @@ class OpenAIModel:
         return Decision(content, tuple(calls), waiting, usage, finish, wait_for)
 
     async def summarize(self, previous: str, fragment: str, max_bytes: int) -> Summary:
-        payload = {"model": self.settings.model, "max_tokens": self.max_output_tokens,
+        payload = {"model": self.settings.model, self.settings.max_tokens_field: self.max_output_tokens,
                    "messages": [{"role": "system", "content": SUMMARY_SYSTEM},
                                 {"role": "user", "content": json.dumps({
                                     "previous_summary": previous, "next_fragment": fragment,
@@ -205,6 +218,10 @@ class OpenAIModel:
             payload["thinking"] = {"type": "enabled" if self.settings.thinking else "disabled"}
         if self.settings.reasoning and self.settings.thinking is not False:
             payload["reasoning_effort"] = self.settings.reasoning
+        if self.settings.stream:
+            payload["stream"] = True
+            if self.settings.stream_usage:
+                payload["stream_options"] = {"include_usage": True}
         started = time.monotonic()
         headers = {"Authorization": f"Bearer {self.settings.api_key}"}
         if self.settings.provider == "tencent" and payload.get("prompt_cache_key"):
@@ -214,36 +231,32 @@ class OpenAIModel:
                 raise ModelError("model is closed", kind="fatal")
             if self._client is None:
                 self._client = httpx.AsyncClient(timeout=self.timeout, transport=self._transport)
-            response = await self._client.post(
+            async with self._client.stream(
+                "POST",
                 f"{self.settings.base_url.rstrip('/')}/chat/completions", json=payload,
                 headers=headers, timeout=self.timeout,
-            )
-            # Do not expose URLs, credentials, request headers, or gateway error bodies.
-            if response.is_error:
-                self._record(payload, {"http_status": response.status_code}, started)
-                status = response.status_code
-                kind = "fatal"
-                if status in {408, 429, 500, 502, 503, 504}:
-                    kind = "transient"
-                elif status == 413 or (status == 400 and any(
-                        marker in response.text.lower() for marker in (
-                            "context_length_exceeded", "maximum context", "context window",
-                            "context length", "too many tokens"))):
-                    kind = "context"
-                try:
-                    delay = float(response.headers.get("retry-after", "0"))
-                except ValueError:
-                    delay = 0
-                if not math.isfinite(delay) or delay < 0:
-                    delay = 0
-                raise ModelError(f"model HTTP {status}", kind=kind, retry_after=min(delay, 30),
-                                 usage={})
-            try:
-                body = response.json()
-            except ValueError:
-                self._record(payload, {"invalid_json": True}, started)
-                raise ModelError("model returned invalid JSON", kind="invalid_response",
-                                 usage={}) from None
+            ) as response:
+                content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+                if response.is_error:
+                    self._record(payload, {"http_status": response.status_code}, started)
+                    if response.status_code == 400:
+                        await response.aread()
+                    raise _http_error(response)
+                if self.settings.stream and content_type == "text/event-stream":
+                    try:
+                        body = await read_chat_stream(response)
+                    except ModelError as exc:
+                        self._record(payload, {"stream_error": str(exc), "usage": exc.usage}, started)
+                        raise
+                else:
+                    # Some compatible gateways ignore stream and return a JSON reply.
+                    await response.aread()
+                    try:
+                        body = response.json()
+                    except ValueError:
+                        self._record(payload, {"invalid_json": True}, started)
+                        raise ModelError("model returned invalid JSON", kind="invalid_response",
+                                         usage={}) from None
         except httpx.HTTPError as exc:
             self._record(payload, {"transport_error": type(exc).__name__}, started)
             raise ModelError(f"model transport {type(exc).__name__}", kind="transient",
@@ -268,3 +281,22 @@ class OpenAIModel:
                 stream.write(json.dumps({"request": payload, "response": result,
                                          "elapsed_s": time.monotonic() - started},
                                         ensure_ascii=False) + "\n")
+
+
+def _http_error(response) -> ModelError:
+    # Gateway error bodies are used only for classification.
+    status = response.status_code
+    kind = "fatal"
+    if status in {408, 429, 500, 502, 503, 504}:
+        kind = "transient"
+    elif status == 413 or (status == 400 and any(marker in response.text.lower() for marker in (
+            "context_length_exceeded", "maximum context", "context window",
+            "context length", "too many tokens"))):
+        kind = "context"
+    try:
+        delay = float(response.headers.get("retry-after", "0"))
+    except ValueError:
+        delay = 0
+    if not math.isfinite(delay) or delay < 0:
+        delay = 0
+    return ModelError(f"model HTTP {status}", kind=kind, retry_after=min(delay, 30), usage={})

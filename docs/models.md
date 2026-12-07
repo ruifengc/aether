@@ -36,6 +36,9 @@ The adapter creates its HTTP client on the first request and reuses the connecti
 | `provider` | `"openai-compatible"` | `tencent` enables TokenHub routing; other values use ordinary compatible requests |
 | `reasoning` | `None` | Value sent as `reasoning_effort`; `None` omits it |
 | `thinking` | `None` | `True` enables, `False` disables, `None` leaves the provider default |
+| `stream` | `False` | Request Chat Completions server-sent events for decisions and summaries |
+| `stream_usage` | `True` | When streaming, request a final usage chunk |
+| `max_tokens_field` | `"max_tokens"` | Output limit field, either `"max_tokens"` or `"max_completion_tokens"` |
 
 When thinking is explicitly disabled, the adapter omits `reasoning_effort`. Omitting effort does not disable thinking. The default request omits both extensions. Set them explicitly with providers that support them. `Settings` excludes credentials and the API root from its representation.
 
@@ -47,7 +50,22 @@ The adapter places application instructions in the system message alongside the 
 
 The provider returns ordinary function calls for tools. The adapter also exposes an `await_input` control function to express a wait. Calling it without arguments waits for new input. Its optional `wait_for` array selects call indexes or existing operation IDs; an empty array makes a new batch nonblocking. This name is reserved by the adapter. See [decision behavior](api.md#model-and-tool-contracts).
 
-The conversation is represented by current runtime state rather than a replay of native assistant/tool messages. Native reasoning history, image inputs and token streaming are not implemented. Tools remain associated with the runtime's actual operations and results.
+The adapter represents the conversation as current runtime state and associates tools with actual operations and results.
+
+With `stream=True`, the adapter collects text and indexed tool-call fragments into one response. It requires a finished choice and the stream's terminal event before returning a decision to the runtime. The runtime applies its normal input-version check before publishing output or starting tools. A compatible endpoint that returns ordinary JSON when streaming is requested can still complete the call. Set `stream_usage=False` if the gateway rejects `stream_options`. Usage reporting depends on the endpoint and can be incomplete if a stream ends early.
+
+### Compatible streaming endpoints
+
+Set `stream=True` and supply the model ID available on your account. Use the Chat Completions base URL for the chosen endpoint.
+
+| Service | Base URL or configuration source | Settings |
+| --- | --- | --- |
+| OpenAI | `https://api.openai.com/v1` | `max_tokens_field="max_completion_tokens"` ([API reference](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)) |
+| Tencent TokenHub | `https://tokenhub.tencentmaas.com/v1` | `provider="tencent"` for session routing ([DeepSeek guide](https://cloud.tencent.com/document/product/1823/132248)) |
+| DeepSeek | `https://api.deepseek.com` | `max_tokens_field="max_tokens"` ([API reference](https://api-docs.deepseek.com/api/create-chat-completion/)) |
+| Qwen / Model Studio | Workspace URL ending in `/compatible-mode/v1` | Use the region-specific URL in the [compatibility guide](https://www.alibabacloud.com/help/en/model-studio/compatibility-of-openai-with-dashscope) |
+| Kimi / Moonshot | `https://api.moonshot.cn/v1` | `max_tokens_field="max_completion_tokens"` ([API reference](https://platform.kimi.com/docs/api/chat)) |
+| GLM / Z.AI | `https://api.z.ai/api/paas/v4` | `stream_usage=False` leaves usage reporting to the endpoint ([API reference](https://docs.z.ai/api-reference/llm/chat-completion)) |
 
 ### Usage and caching
 
