@@ -85,6 +85,7 @@ class Subscription:
 class _Conversation:
     context: Context = field(default_factory=Context)
     active: str | None = None
+    input_usage: tuple[int, int, list[ToolDefinition]] | None = None
 
 
 @dataclass
@@ -113,6 +114,7 @@ class _Run:
     recoveries: int = 0
     feedback: str | dict = ""
     context_budget: int = 0
+    decision_size: tuple[int, list[ToolDefinition]] | None = None
     phase: str | None = None
     tool_calls: int = 0
     discarded: int = 0
@@ -422,6 +424,7 @@ class Agent:
                         run.model_id = None
                         run.phase = None
                         run.context.apply(update)
+                        self._conversations[run.conversation_id].input_usage = None
                         run.summary_cache.clear()
                         run.dirty = True
                         self._emit(run, "context.compacted", through=update["through"],
@@ -474,32 +477,40 @@ class Agent:
         # itself does not consume a decision attempt.
         view["budget"] = self._budget(run, next_model_call=True)
         schemas = self._tool_definitions()
-        if self.context_policy.size(view["context"], schemas, view["pending"],
-                                    run.feedback, view["completed"],
-                                    self._system_prompt, budget=view["budget"]) > run.context_budget:
+        size = self.context_policy.size(view["context"], schemas, view["pending"], run.feedback,
+                                        view["completed"], self._system_prompt, budget=view["budget"])
+        budget = run.context_budget
+        sample = self._conversations[run.conversation_id].input_usage
+        if sample is not None and schemas == sample[2]:
+            sample_bytes, sample_tokens, _ = sample
+            budget = self.context_policy.calibrated_budget(budget, sample_bytes, sample_tokens)
+        if size > budget:
             run.phase = "compacting"
             self._emit(run, "context.compacting", through=run.context.through,
                        input_version=version)
             run.state = "waiting"
-            self._spawn(run, operation_id, self._compact(run, operation_id, view, schemas))
+            self._spawn(run, operation_id, self._compact(run, operation_id, view, schemas, budget))
             return
         run.model_calls += 1
+        if self.context_policy.input_tokens is not None:
+            run.decision_size = (size, schemas)
         run.model_started_at = time.monotonic()
         view["model_calls"] = run.model_calls
         run.phase = "deciding"
         self._emit(run, "model.started", operation_id=operation_id, input_version=version)
         run.state = "waiting"
-        self._spawn(run, operation_id, self._decide(run, operation_id, version, view))
+        self._spawn(run, operation_id, self._decide(run, operation_id, version, view, schemas))
 
     def _spawn(self, run: _Run, operation_id: str, coroutine):
         task = asyncio.create_task(coroutine)
         run.effects[operation_id] = task
         task.add_done_callback(lambda _: run.effects.pop(operation_id, None))
 
-    async def _decide(self, run: _Run, operation_id: str, version: int, view: dict):
+    async def _decide(self, run: _Run, operation_id: str, version: int, view: dict,
+                      schemas: list[ToolDefinition]):
         try:
             async with asyncio.timeout(self.limits.model_timeout):
-                decision = await self.model.decide(view, self._tool_definitions())
+                decision = await self.model.decide(view, deepcopy(schemas))
             result = decision
         except asyncio.CancelledError:
             return
@@ -514,7 +525,7 @@ class Agent:
             return
         run.inbox.put_nowait(("model", (operation_id, version, result)))
 
-    async def _compact(self, run: _Run, operation_id: str, view: dict, schemas: list):
+    async def _compact(self, run: _Run, operation_id: str, view: dict, schemas: list, budget: int):
         cached = run.summary_cache.copy()
         remaining = self.limits.summary_calls - run.summary_calls
         calls = 0
@@ -543,10 +554,10 @@ class Agent:
             if self.summarizer is None:
                 raise ModelError("context limit reached; model needs a summarizer")
             update = await compact(view["context"], self.context_policy, schemas, view["pending"],
-                                   summarize, budget=run.context_budget, feedback=run.feedback,
+                                   summarize, budget=budget, feedback=run.feedback,
                                    max_calls=self.limits.summary_calls,
                                    completed=view["completed"], system_prompt=self._system_prompt,
-                                   runtime_budget=view["budget"])
+                                   runtime_budget=view["budget"], fragment_budget=run.context_budget)
         except asyncio.CancelledError:
             return
         except TimeoutError:
@@ -629,6 +640,8 @@ class Agent:
         if operation_id != run.model_id:
             return
         phase = run.phase
+        decision_size = run.decision_size
+        run.decision_size = None
         run.model_id = None
         run.phase = None
         if run.cancel_requested:
@@ -682,6 +695,10 @@ class Agent:
                                "the remaining tool budget, or give a complete answer without tools.",
                 })
             return
+        tokens = result.usage.get("prompt_tokens")
+        if decision_size is not None and type(tokens) is int and tokens > 0:
+            size, schemas = decision_size
+            self._conversations[run.conversation_id].input_usage = (size, tokens, schemas)
         run.feedback = ""
         if result.content:
             run.output = result.content
@@ -756,6 +773,7 @@ class Agent:
             conversation.active = None
         run.model_id = None
         run.phase = None
+        run.decision_size = None
         run.dirty = False
         self._emit(run, f"run.{state}", output=run.output, error=error)
         for sub in tuple(run.subscribers):

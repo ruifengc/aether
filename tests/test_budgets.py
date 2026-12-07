@@ -144,6 +144,38 @@ class BudgetTests(unittest.IsolatedAsyncioTestCase):
             reply.set_result(Decision("done"))
             await agent.wait(receipt.run_id, timeout=1)
 
+    async def test_reported_input_usage_calibrates_only_matching_conversation_requests(self):
+        policy = ContextPolicy(input_bytes=10000, input_tokens=1500, summary_bytes=100,
+                               overhead_bytes=200, keep_recent=1)
+        for subsequent in ("same conversation", "other conversation", "new tool", "no usage"):
+            with self.subTest(subsequent=subsequent):
+                model = ControlledModel()
+                summarized = []
+
+                async def summarize(previous, fragment, max_bytes, *, calls=summarized):
+                    calls.append(fragment)
+                    return Summary("Earlier report was received.")
+
+                async with Agent(model, context=policy, summarizer=summarize) as agent:
+                    first = await agent.submit("A" * 1200, conversation_id="reports")
+                    view, reply = await model.next()
+                    self.assertEqual(view["context"]["through"], 0)
+                    usage = {} if subsequent == "no usage" else {"prompt_tokens": 1200}
+                    reply.set_result(Decision("ok", usage=usage))
+                    await agent.wait(first.run_id, timeout=1)
+                    if subsequent == "new tool":
+                        agent.register_tool(Tool("status", "Read status", {}, lambda: "ok"))
+                    conversation = "different" if subsequent == "other conversation" else "reports"
+                    second = await agent.submit("B" * 3200, conversation_id=conversation)
+                    view, reply = await model.next()
+                    expected = subsequent == "same conversation"
+                    self.assertEqual(bool(summarized), expected)
+                    self.assertEqual(view["context"]["through"] > 0, expected)
+                    reply.set_result(Decision("done"))
+                    result = await agent.wait(second.run_id, timeout=1)
+                    self.assertEqual(result["model_calls"], 1)
+                    self.assertEqual(result["summary_calls"], int(expected))
+
 
 class UsageTests(unittest.IsolatedAsyncioTestCase):
     async def test_details_include_truncated_attempt_and_report_partial_coverage(self):

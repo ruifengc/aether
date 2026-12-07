@@ -120,11 +120,14 @@ For a large result whose details can be read independently, a tool can return an
 | `ContextPolicy` field | Default | Meaning |
 | --- | --- | --- |
 | `input_bytes` | 24000 | Conservative UTF-8 input estimate |
+| `input_tokens` | `None` | Optional input token target calibrated from reported usage |
 | `summary_bytes` | 1200 | Summary size estimate, including JSON string encoding |
 | `keep_recent` | 6 | Number of recent messages preferred for retention |
 | `overhead_bytes` | 2048 | Allowance for protocol and request formatting |
 
 The estimate includes tools, pending and completed operations, instructions and runtime budgets. Leave room outside it for model output. It does not discover provider context windows or count exact tokens. An actual context-limit response reduces the allowance before retrying.
+
+With `input_tokens` set, the runtime uses the ratio of estimated bytes to reported input tokens from the most recent accepted decision with usable usage in the same conversation. The ratio lowers the byte allowance when the estimated input would exceed the token target. The configured `input_bytes` remains the upper bound and applies before a sample is available. Tool definition changes and history compaction invalidate the calibration. Use this policy with a model that keeps the same provider and tokenizer across decisions. Summary requests can read up to the byte allowance even when the next decision has a lower calibrated target.
 
 Compaction processes complete messages in order, splitting a record only when necessary. A custom summarizer implements `async (previous, fragment, max_bytes) -> Summary`; fragments are JSON text containing records or labelled record fragments. It must return nonblank text within the size allowance. All pieces succeed before history changes. Recent messages and new arrivals survive; complete older user messages may be retained within the same budget. Successful identical summary pieces can be reused during recovery in that run.
 

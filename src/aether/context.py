@@ -21,6 +21,7 @@ class ContextPolicy:
     summary_bytes: int = 1200
     keep_recent: int = 6
     overhead_bytes: int = 2048
+    input_tokens: int | None = None
 
     def __post_init__(self):
         for value in (self.input_bytes, self.summary_bytes, self.overhead_bytes):
@@ -28,8 +29,18 @@ class ContextPolicy:
                 raise ValueError("context budgets must be positive integers")
         if type(self.keep_recent) is not int or self.keep_recent < 0:
             raise ValueError("keep_recent must be a nonnegative integer")
+        if self.input_tokens is not None and (
+            type(self.input_tokens) is not int or self.input_tokens < 1
+        ):
+            raise ValueError("input_tokens must be a positive integer")
         if self.input_bytes <= self.overhead_bytes + 2 * self.summary_bytes + 512:
             raise ValueError("input allowance must leave space for summary and messages")
+
+    def calibrated_budget(self, budget: int, sample_bytes: int, sample_tokens: int) -> int:
+        if self.input_tokens is None:
+            return budget
+        minimum = self.overhead_bytes + 2 * self.summary_bytes + 513
+        return min(budget, max(minimum, self.input_tokens * sample_bytes // sample_tokens))
 
     def size(self, context: dict, tools: list, pending: list, feedback: str | dict = "",
              completed: list | None = None, system_prompt: str = "", *,
@@ -119,7 +130,7 @@ def _summary_fragments(messages: list[dict], policy: ContextPolicy, budget: int)
 async def compact(view: dict, policy: ContextPolicy, tools: list, pending: list,
                   summarize, *, budget: int, feedback: str | dict = "", max_calls: int = 12,
                   completed: list | None = None, system_prompt: str = "",
-                  runtime_budget: dict | None = None) -> dict:
+                  runtime_budget: dict | None = None, fragment_budget: int | None = None) -> dict:
     """Fold an old prefix in bounded chunks. Never slice content out of existence."""
     messages = view["messages"]
     if not messages:
@@ -148,7 +159,9 @@ async def compact(view: dict, policy: ContextPolicy, tools: list, pending: list,
                              kind="fatal")
         keep -= 1
     summary = view["summary"]
-    for index, chunk in enumerate(_summary_fragments(messages[:cut], policy, budget)):
+    # A summary request can read more than the next decision is meant to keep.
+    for index, chunk in enumerate(_summary_fragments(messages[:cut], policy,
+                                                     fragment_budget or budget)):
         if index >= max_calls:
             raise ModelError("summary_call_limit", kind="fatal")
         result = await summarize(summary, chunk, policy.summary_bytes)
