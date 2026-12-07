@@ -111,6 +111,8 @@ All references are checked before output or tool execution. A batch that exceeds
 
 `Tool(name, description, parameters, handler)` holds the public definition and callable. The runtime checks the Python signature, runs synchronous functions in a thread and awaits asynchronous functions. Results must be JSON-serializable and within `tool_result_chars`. The parameter schema is sent to the model; the runtime does not implement general JSON Schema validation. Unknown tools, invalid arguments, exceptions and timeouts become tool error results. Registration enables execution immediately.
 
+For a large result whose details can be read independently, a tool can return an index and accept a second call for a selected part. This can reduce model input when only a small part is needed, with an extra model decision and tool call.
+
 ## Context and limits
 
 `context` contains `summary`, `through` and `messages`. `through` marks the summarized prefix; some complete user messages at or before that position may still be retained. Models must use the provided messages rather than filtering them again. The adapter sends this context, not a second copy of `inputs`.

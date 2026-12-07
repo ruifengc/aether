@@ -111,6 +111,8 @@ Decision(calls=(Call("fast"), Call("slow")), wait_for=(0,))
 
 `Tool(name, description, parameters, handler)` 保存公共定义和函数。内核检查 Python 函数签名，同步函数在线程执行，异步函数直接等待。结果须可被 JSON 序列化，且不超过 `tool_result_chars`。参数 schema 发送给模型，内核没有实现通用 JSON Schema 校验。未知工具、参数错误、异常和超时作为工具错误结果返回。注册后即可执行。
 
+如果工具结果很大，且各部分可以独立查询，可以先返回索引，再由模型调用工具读取所需部分。只需少量数据时，这种方式可以减少模型输入，同时会多一次模型决定和工具调用。
+
 ## 上下文和执行限制
 
 `context` 包含 `summary`、`through` 和 `messages`。`through` 标记已经摘要的前缀，但其中某些完整用户消息仍可能保留。模型应直接使用提供的消息，不能再自行按该位置过滤。适配器使用这份上下文，不再重复发送 `inputs`。
