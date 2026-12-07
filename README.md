@@ -46,6 +46,8 @@ asyncio.run(main())
 
 `submit` returns once the input is accepted. `wait` waits for that run to finish. Queries and subscriptions let the application observe work without taking over its execution. Aether manages the model's HTTP connections and closes them when the Agent closes.
 
+For DeepSeek V4.1 Flash on Tencent TokenHub, see the [TokenHub example](docs/models.md#tokenhub) for session routing, thinking, streaming and context calibration.
+
 ## Adding tools
 
 A tool is a name, a description, a JSON parameter definition and an ordinary Python function. Register only the capabilities your application needs:

@@ -75,6 +75,56 @@ The adapter forwards provider usage into the runtime. Cache counters can be name
 
 An optional `record_path` writes request/response JSON lines and elapsed time for diagnosis. It does not write authorization headers. The content can include application messages and model responses, so choose storage and retention appropriate to that data.
 
+## TokenHub
+
+For DeepSeek V4.1 Flash 1017 on Tencent TokenHub, use the model ID `deepseek/deepseek-flash`. Install the `live` extra with `uv sync --extra live` and supply a TokenHub API key in `TOKENHUB_API_KEY`. [Tencent model migration notice](https://cloud.tencent.com/announce/detail/2568)
+
+```python
+import asyncio
+import os
+
+from aether import Agent, ContextPolicy
+from aether.adapters import OpenAIModel, Settings
+
+
+async def main():
+    model = OpenAIModel(
+        Settings(
+            api_key=os.environ["TOKENHUB_API_KEY"],
+            base_url="https://tokenhub.tencentmaas.com/v1",
+            model="deepseek/deepseek-flash",
+            provider="tencent",
+            thinking=True,
+            reasoning="low",
+            stream=True,
+        ),
+        max_tokens=4096,
+    )
+    context = ContextPolicy(input_bytes=56_000, input_tokens=16_000, summary_bytes=1800)
+    async with Agent(model, context=context) as agent:
+        first = await agent.submit("Remember the project ID ORBIT-17. Reply with that ID.")
+        result = await agent.wait(first.run_id)
+        if result["state"] != "succeeded":
+            raise RuntimeError(result["error"])
+
+        follow_up = await agent.submit(
+            "What is the project ID?", conversation_id=first.conversation_id,
+        )
+        result = await agent.wait(follow_up.run_id)
+        if result["state"] != "succeeded":
+            raise RuntimeError(result["error"])
+        print(result["output"])
+        print(result["usage"])
+
+
+asyncio.run(main())
+```
+
+- `provider="tencent"` enables session routing. Reuse the receipt's `conversation_id` across runs to retain conversation history and its routing key. For a follow-up during an unfinished run, pass `run_id` instead. [Agent API](api.md#messages-conversations-and-runs)
+- `thinking=True` and `reasoning="low"` select thinking mode and its effort. To turn thinking off, set `thinking=False`; the adapter omits `reasoning_effort` in that mode. Generated reasoning can use part of `max_tokens`. [TokenHub DeepSeek guide](https://cloud.tencent.com/document/product/1823/132248)
+- `stream=True` enables SSE between TokenHub and the adapter. Aether publishes each complete decision after its input-version check. The response's usage belongs to the run, and cache or reasoning details appear when TokenHub reports them.
+- `input_tokens=16_000` is an example target for long conversations. It starts using reported usage after a decision provides a valid sample. `input_bytes` caps the byte estimate, and the output limit is configured separately. [Context and limits](api.md#context-and-limits)
+
 ## Implementing a model
 
 A model implements the `Model` protocol from `aether.contracts`; inheritance is not required:

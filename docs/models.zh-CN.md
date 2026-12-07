@@ -75,6 +75,56 @@ async with Agent(model) as agent:
 
 可选的 `record_path` 以 JSON 行记录请求、响应和耗时，用于诊断，不写入鉴权头。内容可能包含应用消息和模型响应，存储位置及保留时间应与这些数据相匹配。
 
+## TokenHub
+
+在腾讯 TokenHub 上使用 DeepSeek V4.1 Flash 1017 时，模型 ID 填 `deepseek/deepseek-flash`。先运行 `uv sync --extra live`，再由应用通过 `TOKENHUB_API_KEY` 提供 TokenHub 的 API 密钥。[腾讯云模型迁移公告](https://cloud.tencent.com/announce/detail/2568)
+
+```python
+import asyncio
+import os
+
+from aether import Agent, ContextPolicy
+from aether.adapters import OpenAIModel, Settings
+
+
+async def main():
+    model = OpenAIModel(
+        Settings(
+            api_key=os.environ["TOKENHUB_API_KEY"],
+            base_url="https://tokenhub.tencentmaas.com/v1",
+            model="deepseek/deepseek-flash",
+            provider="tencent",
+            thinking=True,
+            reasoning="low",
+            stream=True,
+        ),
+        max_tokens=4096,
+    )
+    context = ContextPolicy(input_bytes=56_000, input_tokens=16_000, summary_bytes=1800)
+    async with Agent(model, context=context) as agent:
+        first = await agent.submit("Remember the project ID ORBIT-17. Reply with that ID.")
+        result = await agent.wait(first.run_id)
+        if result["state"] != "succeeded":
+            raise RuntimeError(result["error"])
+
+        follow_up = await agent.submit(
+            "What is the project ID?", conversation_id=first.conversation_id,
+        )
+        result = await agent.wait(follow_up.run_id)
+        if result["state"] != "succeeded":
+            raise RuntimeError(result["error"])
+        print(result["output"])
+        print(result["usage"])
+
+
+asyncio.run(main())
+```
+
+- `provider="tencent"` 启用会话路由。跨次运行传入回执的 `conversation_id`，即可延续同一会话的历史和路由键。在尚未结束的运行里补充要求时，传入 `run_id`。[Agent API](api.zh-CN.md#消息会话与运行)
+- `thinking=True` 和 `reasoning="low"` 选择思考模式及强度。需要关闭思考时设置 `thinking=False`，适配器会省略 `reasoning_effort`。思考 token 可能占用 `max_tokens`。[TokenHub DeepSeek 调用指南](https://cloud.tencent.com/document/product/1823/132248)
+- `stream=True` 启用 TokenHub 到适配器的 SSE。Aether 收到完整决定并检查输入版本后才发布输出。`usage` 统计本次运行的用量，TokenHub 上报时还会包含缓存和推理明细。
+- `input_tokens=16_000` 是长会话的示例目标。模型决定返回有效用量后，内核才用它校准压缩门槛。`input_bytes` 是字节估算上限，输出额度单独配置。[上下文和执行限制](api.zh-CN.md#上下文和执行限制)
+
 ## 实现模型接口
 
 模型实现 `aether.contracts` 中的 `Model` 协议，无需继承基类：

@@ -46,6 +46,8 @@ asyncio.run(main())
 
 `submit` 在输入被接收后返回；`wait` 等待本次运行结束。应用也可以通过查询和订阅观察执行过程。Aether 自行管理模型的 HTTP 连接，在 Agent 关闭时释放。
 
+在腾讯 TokenHub 上使用 DeepSeek V4.1 Flash 时，可以按 [TokenHub 示例](docs/models.zh-CN.md#tokenhub)配置会话路由、思考模式、流式响应和上下文校准。
+
 ## 添加工具
 
 工具由名称、说明、JSON 参数定义和普通 Python 函数组成。应用按需注册需要的能力：
