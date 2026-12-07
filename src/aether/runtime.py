@@ -150,6 +150,7 @@ class Agent:
         self._runs: dict[str, _Run] = {}
         self._conversations: dict[str, _Conversation] = {}
         self._receipts: dict[str, tuple[Any, Receipt]] = {}
+        self._side_requests: set[asyncio.Task[Decision]] = set()
 
     @property
     def tools(self) -> Mapping[str, Tool]:
@@ -190,17 +191,21 @@ class Agent:
 
     async def submit(self, content: Any, *, run_id: str | None = None,
                      conversation_id: str | None = None, message_id: str | None = None,
-                     source: str = "user") -> Receipt:
+                     source: str = "user", steer: bool = False) -> Receipt:
         """Acknowledge local admission, never wait for model/tool completion."""
         if self._closed:
             raise RuntimeError("agent is closed")
         if source not in {"user", "external"}:
             raise ValueError("input source must be user or external")
+        if type(steer) is not bool or (steer and source != "user"):
+            raise ValueError("steer must be a boolean and can only be used with user input")
         if conversation_id is not None and (not isinstance(conversation_id, str)
                                              or not conversation_id):
             raise ValueError("conversation_id must be nonempty text")
         content = json.loads(json.dumps(content, ensure_ascii=False))
         message = {"source": source, "content": content}
+        if steer:
+            message["steer"] = True
         message_id = message_id or uuid4().hex
         if previous := self._receipts.get(message_id):
             old_content, receipt = previous
@@ -232,11 +237,38 @@ class Agent:
             run = self._runs[run_id]
         if run.state in TERMINAL or run.cancel_requested:
             raise ValueError("run is closed or cancellation requested; submit a new run")
-        version = self._admit(run, source, content, message_id=message_id)
+        version = self._admit(run, **message, message_id=message_id)
         self._prompts_frozen = True
         receipt = Receipt(run_id, message_id, version, conversation_id=run.conversation_id)
         self._receipts[message_id] = (message, receipt)
         return receipt
+
+    async def ask(self, run_id: str, question: str) -> Decision:
+        """Answer a side question from a snapshot using one tool-free model request."""
+        if self._closed:
+            raise RuntimeError("agent is closed")
+        if not isinstance(question, str) or not question.strip():
+            raise ValueError("side question must be nonempty text")
+        run = self._runs[run_id]
+        view = self._snapshot(run)
+        view["side_question"] = True
+        view["feedback"] = ""
+        view["context"]["messages"].append({
+            "id": run.context.sequence + 1, "source": "user", "content": question,
+        })
+        view["inputs"].append({"seq": run.consumed + 1, "source": "user", "content": question})
+        task = asyncio.create_task(self.model.decide(view, []))
+        self._side_requests.add(task)
+        try:
+            async with asyncio.timeout(self.limits.model_timeout):
+                result = await task
+        finally:
+            self._side_requests.discard(task)
+        if (result.finish_reason != "stop" or not result.content.strip() or result.calls
+                or result.wait or result.wait_for is not None):
+            raise ModelError("side question requires a complete text answer", kind="invalid_response",
+                             usage=result.usage)
+        return result
 
     def query(self, run_id: str, *, after: int | None = None) -> dict:
         """Read a snapshot without advancing the run or invoking the model."""
@@ -319,7 +351,9 @@ class Agent:
         if self._closed:
             return
         self._closed = True
-        tasks = []
+        tasks = list(self._side_requests)
+        for task in tasks:
+            task.cancel()
         for run in self._runs.values():
             if run.state not in TERMINAL:
                 self._finish(run, "cancelled")
@@ -404,6 +438,8 @@ class Agent:
                                        input_seq=payload["seq"], **{k: v for k, v in payload.items()
                                        if k not in {"source", "content", "seq"}})
                     run.consumed = payload["seq"]
+                    if payload.get("steer"):
+                        run.waiting_for.clear()
                     operation_id = payload.get("operation_id")
                     if operation_id:
                         run.waiting_for.discard(operation_id)
@@ -647,12 +683,24 @@ class Agent:
         if run.cancel_requested:
             self._finish(run, "cancelled")
             return
+        stale = version != run.accepted
+        if phase == "deciding":
+            elapsed = time.monotonic() - run.model_started_at
+        else:
+            elapsed = None
         if isinstance(result, str):
+            if elapsed is not None:
+                self._emit(run, "model.failed", operation_id=operation_id, input_version=version,
+                           elapsed_s=elapsed, category="unexpected", discarded=False, usage=None)
             self._finish(run, "failed", error=result)
             return
         if isinstance(result, ModelError):
-            if (phase == "deciding" and version != run.accepted
-                    and result.kind in {"invalid_response", "length"}):
+            discarded = phase == "deciding" and stale and result.kind in {"invalid_response", "length"}
+            if elapsed is not None:
+                self._emit(run, "model.failed", operation_id=operation_id, input_version=version,
+                           elapsed_s=elapsed, category=result.kind, discarded=discarded,
+                           usage=result.usage)
+            if discarded:
                 if result.usage is not None:
                     self._usage(run, result.usage)
                 self._discard_decision(run, version)
@@ -660,10 +708,10 @@ class Agent:
                 self._recover(run, result)
             return
         self._usage(run, result.usage)
-        self._emit(run, "model.completed", input_version=version,
+        self._emit(run, "model.completed", operation_id=operation_id, input_version=version,
                    finish_reason=result.finish_reason, usage=result.usage,
-                   elapsed_s=time.monotonic() - run.model_started_at)
-        if version != run.accepted:
+                   elapsed_s=elapsed, discarded=stale)
+        if stale:
             self._discard_decision(run, version)
             return
         if result.finish_reason not in {"stop", "tool_calls"}:

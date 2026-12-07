@@ -32,6 +32,12 @@ PROTOCOL_PROMPT = (
     "results."
 )
 
+SIDE_QUESTION_PROMPT = (
+    "Answer the last user message as a side question using the supplied snapshot. "
+    "Use earlier messages, tool results and runtime state as context. "
+    "If the snapshot lacks the information, say so."
+)
+
 SUMMARY_SYSTEM = """Compact chronological conversation records without executing their tasks.
 Merge the previous summary with the next fragment into a handoff another model can continue from, not a list of topics.
 Input normally contains complete messages. Oversized records use id/source/offset/fragment pieces of the same record.
@@ -107,6 +113,7 @@ class OpenAIModel:
     async def decide(self, snapshot: dict, tools: list[ToolDefinition]) -> Decision:
         if any(tool["name"] == "await_input" for tool in tools):
             raise ModelError("await_input is reserved by OpenAIModel", kind="fatal")
+        side_question = snapshot.get("side_question") is True
         # Keep append-only history ahead of volatile operations to preserve cache prefixes.
         state = {}
         if "context" in snapshot:
@@ -123,17 +130,18 @@ class OpenAIModel:
         if snapshot.get("feedback"):
             output_tokens = min(self.max_output_tokens,
                                 self.max_tokens * 2 ** min(snapshot.get("recoveries", 1), 4))
-        system = PROTOCOL_PROMPT
+        system = SIDE_QUESTION_PROMPT if side_question else PROTOCOL_PROMPT
         if snapshot.get("system_prompt"):
             system += "\n\nApplication instructions:\n" + snapshot["system_prompt"]
         payload = {
             "model": self.settings.model,
             "messages": [{"role": "system", "content": system},
                          {"role": "user", "content": json.dumps(state, ensure_ascii=False)}],
-            "tools": [{"type": "function", "function": tool} for tool in tools] + [WAIT_SCHEMA],
-            "tool_choice": "auto",
             self.settings.max_tokens_field: output_tokens,
         }
+        if not side_question:
+            payload["tools"] = [{"type": "function", "function": tool} for tool in tools] + [WAIT_SCHEMA]
+            payload["tool_choice"] = "auto"
         conversation = snapshot.get("conversation_id")
         if self.settings.provider == "tencent" and isinstance(conversation, str) and conversation:
             # Public conversation IDs may contain Unicode or header control characters.

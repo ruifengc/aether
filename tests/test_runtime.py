@@ -65,9 +65,12 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         result = await self.agent.wait(receipt.run_id, timeout=1)
         self.assertEqual(result["output"], "new answer")
         self.assertEqual(result["discarded_decisions"], 1)
-        self.assertEqual([e.data["content"] for e in
-                          self.agent.query(receipt.run_id, after=0)["events"] if e.type == "output"],
-                         ["new answer"])
+        events = self.agent.query(receipt.run_id, after=0)["events"]
+        self.assertEqual([e.data["content"] for e in events if e.type == "output"], ["new answer"])
+        started = [e.data["operation_id"] for e in events if e.type == "model.started"]
+        finished = [e.data for e in events if e.type == "model.completed"]
+        self.assertEqual([e["operation_id"] for e in finished], started)
+        self.assertEqual([e["discarded"] for e in finished], [True, False])
 
     async def test_outdated_format_errors_do_not_use_recovery_budget(self):
         for kind, usage in (("invalid_response", {"prompt_tokens": 11, "completion_tokens": 3}),
@@ -97,6 +100,13 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(result["usage"]["completion_tokens"], 5 if usage else 2)
                     events = agent.query(receipt.run_id, after=0)["events"]
                     self.assertNotIn("model.retrying", [e.type for e in events])
+                    started = next(e.data for e in events if e.type == "model.started")
+                    failed, = [e.data for e in events if e.type == "model.failed"]
+                    self.assertEqual(failed["operation_id"], started["operation_id"])
+                    self.assertEqual(failed["input_version"], 1)
+                    self.assertEqual(failed["category"], kind)
+                    self.assertEqual(failed["usage"], usage)
+                    self.assertTrue(failed["discarded"])
                     self.assertEqual([e.data for e in events if e.type == "decision.discarded"],
                                      [{"input_version": 1, "current_version": 2}])
 

@@ -24,6 +24,49 @@ async def consumed(agent, receipt):
 
 
 class CriticalWaitTests(unittest.IsolatedAsyncioTestCase):
+    async def test_steer_releases_wait_and_keeps_the_inflight_tool(self):
+        model = ControlledModel()
+        gate = asyncio.Event()
+        calls = []
+
+        async def lookup():
+            calls.append("lookup")
+            await gate.wait()
+            return "tool result"
+
+        async with Agent(model, [Tool("lookup", "", {}, lookup)]) as agent:
+            receipt = await agent.submit("start")
+            _, reply = await model.next()
+            reply.set_result(Decision(calls=(Call("lookup"),)))
+            await until(agent, receipt.run_id, lambda e: e.type == "run.waiting")
+            await agent.submit("earlier update", run_id=receipt.run_id)
+            with self.assertRaisesRegex(ValueError, "only be used with user"):
+                await agent.submit("notice", run_id=receipt.run_id, source="external", steer=True)
+            update = await agent.submit("change direction", run_id=receipt.run_id,
+                                        message_id="steer", steer=True)
+            duplicate = await agent.submit("change direction", run_id=receipt.run_id,
+                                           message_id="steer", steer=True)
+            self.assertTrue(duplicate.duplicate)
+            with self.assertRaisesRegex(ValueError, "message_id reused"):
+                await agent.submit("change direction", run_id=receipt.run_id, message_id="steer")
+            view, reply = await model.next()
+            self.assertEqual(view["input_version"], update.input_version)
+            self.assertEqual([item["content"] for item in view["inputs"]],
+                             ["start", "earlier update", "change direction"])
+            self.assertTrue(view["inputs"][-1]["steer"])
+            self.assertEqual(view["waiting_for"], [])
+            operation, = view["pending"]
+            reply.set_result(Decision("redirected"))
+            await until(agent, receipt.run_id, lambda e: e.type == "output")
+            gate.set()
+            view, reply = await model.next()
+            self.assertEqual([item["id"] for item in view["completed"]], [operation["id"]])
+            self.assertEqual([item["content"] for item in view["inputs"] if item["source"] == "tool"],
+                             ["tool result"])
+            reply.set_result(Decision("done"))
+            await agent.wait(receipt.run_id, timeout=1)
+        self.assertEqual(calls, ["lookup"])
+
     async def test_default_batch_coalesces_inputs_without_intermediate_inference(self):
         model = ControlledModel()
         gates = [asyncio.Event(), asyncio.Event()]

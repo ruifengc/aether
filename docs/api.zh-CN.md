@@ -19,7 +19,8 @@ Agent 管理传入的模型实例。使用 `async with Agent(...) as agent`，�
 
 | 操作 | 行为 |
 | --- | --- |
-| `await submit(content, *, run_id=None, conversation_id=None, message_id=None, source="user")` | 接收消息，返回 `Receipt` |
+| `await submit(content, *, run_id=None, conversation_id=None, message_id=None, source="user", steer=False)` | 接收消息，返回 `Receipt` |
+| `await ask(run_id, question)` | 根据当前运行的快照回答旁问 |
 | `query(run_id, *, after=None)` | 读取快照；指定游标时附带其后的事件 |
 | `subscribe(run_id, *, after=None, buffer=128)` | 订阅状态变化和输出 |
 | `await wait(run_id, *, timeout=None)` | 等待运行结束并返回快照 |
@@ -40,9 +41,13 @@ Agent 管理传入的模型实例。使用 `async with Agent(...) as agent`，�
 - 指定运行 ID 时，消息加入该未结束运行；同时指定两个 ID 时必须匹配。
 - 已在取消或已经结束的运行不再接收输入。
 
-`Receipt` 包含 `run_id`、`conversation_id`、`message_id`、`input_version` 和 `duplicate`。回执确认消息进入内存，不代表模型已处理或任务已完成。同一消息 ID、相同内容与来源、兼容目标的重复提交返回原回执，标记 `duplicate=True`；冲突复用会被拒绝。去重只覆盖仍保留的运行记录。
+`Receipt` 包含 `run_id`、`conversation_id`、`message_id`、`input_version` 和 `duplicate`。回执确认消息进入内存，不代表模型已处理或任务已完成。同一消息 ID、相同内容、来源和 `steer` 值、兼容目标的重复提交返回原回执，标记 `duplicate=True`；冲突复用会被拒绝。去重只覆盖仍保留的运行记录。
 
 新消息被接收时更新输入版本。旧版本的模型决定会在发布输出或执行工具前被丢弃。已经运行的工具继续执行，实际结果仍返回本次运行。
+
+用户消息可以设置 `steer=True` 来解除当前工具等待。消息仍按接收顺序处理。当前模型请求结束后，下一次决定可以在工具继续运行期间处理新输入，模型也可以再次选择等待这些工具的结果。
+
+`ask` 根据当前运行快照和旁问单独请求一次模型，无工具定义，接受完整文本回答，并返回带有独立用量的 `Decision`。旁问和回答都留在主运行的历史、事件和额度之外。主模型或工具运行期间也可以调用。它使用 `model_timeout`，随 Agent 关闭而终止。模型实现可通过 `snapshot["side_question"]` 识别此类请求。
 
 ## 观察执行过程
 
@@ -81,7 +86,7 @@ result = await agent.wait(receipt.run_id)
 
 `state="waiting"` 可能正在等待模型、工具、重试或新消息。`phase` 为 `deciding`、`compacting`、`retrying` 或 `None`。`run.waiting` 专指模型提出等待的事件，不覆盖所有等待状态。
 
-事件包括 `input.accepted/consumed`、`model.started/completed/retrying`、`decision.discarded`、`tool.started/late`、`context.compacting/summary_started/summary_reused/compacted`、`output` 和 `run.*`。`model.completed` 包含结束原因、原始用量和整次决定的 `elapsed_s`，该耗时不是首 token 延迟。
+事件包括 `input.accepted/consumed`、`model.started/completed/failed/retrying`、`decision.discarded`、`tool.started/late`、`context.compacting/summary_started/summary_reused/compacted`、`output` 和 `run.*`。可以用 `operation_id` 对应同一次决定的事件。`model.completed` 和 `model.failed` 都提供输入版本、用量、结果是否被丢弃，以及整次请求的 `elapsed_s`，并分别提供结束原因 `finish_reason` 和错误分类 `category`。`model.failed` 的用量缺失时为 `None`。
 
 ## 模型与工具接口
 
@@ -101,7 +106,7 @@ Call(name, arguments={})
 | 空决定 | 尝试有限次数的错误恢复 |
 | 等待同时带工具调用或非空 `wait_for` | 作为冲突决定拒绝 |
 
-`wait_for=None` 等待本批新工具全部返回。空元组表示本批工具不阻挡后续判断。非空元组选择本批调用的零起始序号，或已有在途操作的 ID。错误和超时也算返回；未选中的工具继续运行。等待选定结果期间仍接收新消息，但下次决定需要等这些结果返回。
+`wait_for=None` 等待本批新工具全部返回。空元组表示本批工具不阻挡后续判断。非空元组选择本批调用的零起始序号，或已有在途操作的 ID。错误和超时也算返回；未选中的工具继续运行。等待期间仍接收普通消息。选定结果返回或用户改向解除等待后，可以开始下一次决定。
 
 ```python
 Decision(calls=(Call("fast"), Call("slow")), wait_for=(0,))

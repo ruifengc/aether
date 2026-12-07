@@ -19,7 +19,8 @@ An Agent owns its model instance. Use `async with Agent(...) as agent` or call `
 
 | Operation | Behavior |
 | --- | --- |
-| `await submit(content, *, run_id=None, conversation_id=None, message_id=None, source="user")` | Accept a message and return a `Receipt` |
+| `await submit(content, *, run_id=None, conversation_id=None, message_id=None, source="user", steer=False)` | Accept a message and return a `Receipt` |
+| `await ask(run_id, question)` | Answer a side question from the run's current snapshot |
 | `query(run_id, *, after=None)` | Read a snapshot; include events after the given cursor when supplied |
 | `subscribe(run_id, *, after=None, buffer=128)` | Subscribe to state changes and output |
 | `await wait(run_id, *, timeout=None)` | Wait for a terminal state and return its snapshot |
@@ -40,9 +41,13 @@ Content must be JSON-serializable. The runtime copies it when accepted. `source`
 - With a run ID, input joins that unfinished run. If both IDs are supplied, they must match.
 - Input to a run that is cancelling or already finished is rejected.
 
-`Receipt` contains `run_id`, `conversation_id`, `message_id`, `input_version` and `duplicate`. It acknowledges acceptance into memory, not model processing or task completion. Repeating a message ID with identical content, source and compatible destination returns the original receipt with `duplicate=True`. Conflicting reuse is rejected. Deduplication lasts while the associated run records are retained.
+`Receipt` contains `run_id`, `conversation_id`, `message_id`, `input_version` and `duplicate`. It acknowledges acceptance into memory, not model processing or task completion. Repeating a message ID with identical content, source, and `steer` value and a compatible destination returns the original receipt with `duplicate=True`. Conflicting reuse is rejected. Deduplication lasts while the associated run records are retained.
 
 A newly accepted message changes the input version. A model decision based on an older version is discarded before publishing output or starting tools. Already running tools continue, and their actual results return to the run.
+
+Use `steer=True` on a user message to release the current tool wait. The message is consumed in acceptance order. Once the current model request has settled, the next decision can consider the new input while tools are still running. The model can choose to wait for any of those tools again.
+
+`ask` sends one model request using the run's current snapshot and the question. It takes no tool definitions, accepts a complete text answer, and returns a `Decision` with its own usage. The question and answer stay outside the main run's history, events and budgets. The request can run while the main model or tools are busy. It uses `model_timeout` and closes with the Agent. Model implementations can recognize this request through `snapshot["side_question"]`.
 
 ## Observing work
 
@@ -81,7 +86,7 @@ A snapshot includes:
 
 `state="waiting"` can mean waiting for a model, tools, a retry or new input. `phase` is `deciding`, `compacting`, `retrying` or `None`. `run.waiting` is a specific model wait event, not an event for every use of the waiting state.
 
-Event groups include `input.accepted/consumed`, `model.started/completed/retrying`, `decision.discarded`, `tool.started/late`, `context.compacting/summary_started/summary_reused/compacted`, `output` and `run.*`. A `model.completed` event includes the response finish reason, raw usage and whole-decision `elapsed_s`; that duration is not time to first token.
+Event groups include `input.accepted/consumed`, `model.started/completed/failed/retrying`, `decision.discarded`, `tool.started/late`, `context.compacting/summary_started/summary_reused/compacted`, `output` and `run.*`. Match decision events by `operation_id`. `model.completed` and `model.failed` carry the input version, usage, whether the result was discarded, and `elapsed_s` for the whole request. They report `finish_reason` and `category`, respectively. Missing usage in `model.failed` is `None`.
 
 ## Model and tool contracts
 
@@ -101,7 +106,7 @@ Call(name, arguments={})
 | Empty decision | Attempt bounded error recovery |
 | Wait with calls or nonempty `wait_for` | Reject as inconsistent |
 
-`wait_for=None` waits for all tools in the new batch. An empty tuple makes the batch nonblocking. A nonempty tuple selects zero-based call indexes or existing pending operation IDs. Errors and timeouts also satisfy a selected wait. Pending operations not selected continue running. New messages are accepted during a selected wait, but the next decision waits for those selected results.
+`wait_for=None` waits for all tools in the new batch. An empty tuple makes the batch nonblocking. A nonempty tuple selects zero-based call indexes or existing pending operation IDs. Errors and timeouts also satisfy a selected wait. Pending operations not selected continue running. Ordinary messages are accepted during the wait. The next decision can run when the selected results arrive or a steering message releases the wait.
 
 ```python
 Decision(calls=(Call("fast"), Call("slow")), wait_for=(0,))

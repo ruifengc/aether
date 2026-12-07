@@ -78,6 +78,69 @@ class OpenAIModelTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(agent.query(receipt.run_id)["state"], "cancelled")
         self.assertEqual(order, ["request stopped", "connection closed"])
 
+    async def test_side_question_uses_separate_tool_free_request(self):
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def handle(request):
+            payload = json.loads(request.content)
+            state = json.loads(payload["messages"][1]["content"])
+            latest = state["context"]["messages"][-1]["content"]
+            if latest == "main task":
+                self.assertIn("tools", payload)
+                started.set()
+                await release.wait()
+                content = "main answer"
+            else:
+                self.assertEqual(latest, "side question")
+                self.assertNotIn("tools", payload)
+                self.assertNotIn("tool_choice", payload)
+                self.assertEqual([m["content"] for m in state["context"]["messages"]],
+                                 ["main task", "side question"])
+                content = "side answer"
+            return httpx.Response(200, json={"choices": [{"finish_reason": "stop",
+                "message": {"content": content}}], "usage": {"prompt_tokens": 6, "completion_tokens": 2}})
+
+        async with Agent(self.make_model(self.settings(), transport=httpx.MockTransport(handle))) as agent:
+            receipt = await agent.submit("main task")
+            await asyncio.wait_for(started.wait(), 1)
+            before = agent.query(receipt.run_id)
+            side = await asyncio.wait_for(agent.ask(receipt.run_id, "side question"), 1)
+            self.assertEqual(side.content, "side answer")
+            self.assertEqual(side.usage["prompt_tokens"], 6)
+            self.assertEqual(agent.query(receipt.run_id), before)
+            release.set()
+            result = await agent.wait(receipt.run_id, timeout=1)
+            self.assertEqual(result["output"], "main answer")
+            self.assertEqual(result["usage"]["prompt_tokens"], 6)
+
+    async def test_shutdown_stops_side_model_request_before_closing_connection(self):
+        started, stopped = asyncio.Event(), asyncio.Event()
+
+        async def handle(request):
+            if "tools" in json.loads(request.content):
+                return httpx.Response(200, json={"choices": [{"finish_reason": "stop",
+                    "message": {"content": "done"}}]})
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+
+        class Transport(httpx.MockTransport):
+            async def aclose(self):
+                if not stopped.is_set():
+                    raise AssertionError("closing while side request is in flight")
+                await super().aclose()
+
+        async with Agent(self.make_model(self.settings(), transport=Transport(handle))) as agent:
+            receipt = await agent.submit("main task")
+            await agent.wait(receipt.run_id, timeout=1)
+            task = asyncio.create_task(agent.ask(receipt.run_id, "wait"))
+            await asyncio.wait_for(started.wait(), 1)
+            await agent.close()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
     async def test_explicit_thinking_switch_controls_decisions_and_summary(self):
         for thinking, effort in ((None, None), (None, "high"), (True, "high"), (False, "high")):
             requests = []
