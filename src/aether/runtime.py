@@ -619,10 +619,16 @@ class Agent:
         await asyncio.sleep(delay)
         run.inbox.put_nowait(("retry", operation_id))
 
+    def _discard_decision(self, run: _Run, version: int):
+        run.discarded += 1
+        run.dirty = True
+        self._emit(run, "decision.discarded", input_version=version, current_version=run.accepted)
+
     def _model_result(self, run: _Run, operation_id: str, version: int,
                       result: Decision | str | ModelError):
         if operation_id != run.model_id:
             return
+        phase = run.phase
         run.model_id = None
         run.phase = None
         if run.cancel_requested:
@@ -632,17 +638,20 @@ class Agent:
             self._finish(run, "failed", error=result)
             return
         if isinstance(result, ModelError):
-            self._recover(run, result)
+            if (phase == "deciding" and version != run.accepted
+                    and result.kind in {"invalid_response", "length"}):
+                if result.usage is not None:
+                    self._usage(run, result.usage)
+                self._discard_decision(run, version)
+            else:
+                self._recover(run, result)
             return
         self._usage(run, result.usage)
         self._emit(run, "model.completed", input_version=version,
                    finish_reason=result.finish_reason, usage=result.usage,
                    elapsed_s=time.monotonic() - run.model_started_at)
         if version != run.accepted:
-            run.discarded += 1
-            run.dirty = True
-            self._emit(run, "decision.discarded", input_version=version,
-                       current_version=run.accepted)
+            self._discard_decision(run, version)
             return
         if result.finish_reason not in {"stop", "tool_calls"}:
             if result.finish_reason == "length":

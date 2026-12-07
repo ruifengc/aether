@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from tests_helper import ControlledModel
 
-from aether import Agent, Call, Decision, Limits, SubscriptionOverflow, Tool
+from aether import Agent, Call, Decision, Limits, ModelError, SubscriptionOverflow, Tool
 
 
 def tool(handler, name="lookup"):
@@ -68,6 +68,37 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([e.data["content"] for e in
                           self.agent.query(receipt.run_id, after=0)["events"] if e.type == "output"],
                          ["new answer"])
+
+    async def test_outdated_format_errors_do_not_use_recovery_budget(self):
+        for kind, usage in (("invalid_response", {"prompt_tokens": 11, "completion_tokens": 3}),
+                            ("length", None)):
+            with self.subTest(kind=kind):
+                model = ControlledModel()
+                async with Agent(model, limits=Limits(model_retries=0)) as agent:
+                    receipt = await agent.submit("old")
+                    _, first = await model.next()
+                    await agent.submit("new", run_id=receipt.run_id)
+                    first.set_exception(ModelError("bad reply", kind=kind, retry_after=30,
+                                                   usage=usage))
+                    view, second = await model.next()
+                    self.assertEqual(view["input_version"], 2)
+                    self.assertEqual(view["inputs"][-1]["content"], "new")
+                    self.assertEqual(view["feedback"], "")
+                    second.set_result(Decision("new answer", usage={"prompt_tokens": 7,
+                                                                     "completion_tokens": 2}))
+                    result = await agent.wait(receipt.run_id, timeout=1)
+                    self.assertEqual(result["state"], "succeeded")
+                    self.assertEqual(result["output"], "new answer")
+                    self.assertEqual(result["model_calls"], 2)
+                    self.assertEqual(result["recoveries"], 0)
+                    self.assertEqual(result["discarded_decisions"], 1)
+                    self.assertEqual(result["usage_reports"]["calls"], 2 if usage else 1)
+                    self.assertEqual(result["usage"]["prompt_tokens"], 18 if usage else 7)
+                    self.assertEqual(result["usage"]["completion_tokens"], 5 if usage else 2)
+                    events = agent.query(receipt.run_id, after=0)["events"]
+                    self.assertNotIn("model.retrying", [e.type for e in events])
+                    self.assertEqual([e.data for e in events if e.type == "decision.discarded"],
+                                     [{"input_version": 1, "current_version": 2}])
 
     async def test_input_invalidates_old_tool_plan_before_execution(self):
         executed = []

@@ -137,7 +137,7 @@ Compaction processes complete messages in order, splitting a record only when ne
 
 Model counts include decision attempts, including failed or discarded attempts. Summaries have a separate count. Recovery limits apply to the whole run and do not reset after a successful request. A finished run keeps its terminal state; continuing the conversation starts a new run with new allowances.
 
-`ModelError` classifies failures. `transient`, `context`, `invalid_response` and `length` allow bounded recovery; other kinds terminate the run. Authentication failures are not retried. Truncated output is regenerated without executing incomplete calls. Tool errors are not automatically retried.
+`ModelError` classifies failures. `transient`, `context`, `invalid_response` and `length` allow bounded recovery; other kinds terminate the run. If newer input has already been accepted, an `invalid_response` or `length` error from an older decision is discarded before recovery. The attempt and any reported usage still count. A truncated response for the current input is regenerated without executing incomplete calls. Authentication failures are not retried. Tool errors are not automatically retried.
 
 `usage` recursively sums reported nonnegative integer counters from decisions and summaries. `known` describes completeness of input/output totals. Missing details remain absent. `usage_reports.calls` counts metering reports, and `usage_reports.fields` counts valid reports for each dotted field path. A field reported by fewer requests is a partial total. Equivalent cache counters must not be added together. Calculate a hit rate only when both input and cache counts cover every metering report.
 

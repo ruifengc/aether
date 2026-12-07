@@ -401,18 +401,25 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertGreater(result["summary_calls"], 0)
             self.assertIn("user asked", result["context"]["summary"])
 
-    async def test_auth_failure_is_terminal_and_next_turn_is_still_possible(self):
-        requests = []
+    async def test_auth_failure_is_terminal_even_after_new_input_and_next_turn_can_continue(self):
+        started, release = asyncio.Event(), asyncio.Event()
 
-        def handle(request):
-            requests.append(1)
-            return httpx.Response(401) if len(requests) == 1 else self.response()
+        async def handle(request):
+            if not started.is_set():
+                started.set()
+                await release.wait()
+                return httpx.Response(401)
+            return self.response()
 
         async with Agent(self.model(handle), limits=Limits(retry_delay=0)) as agent:
             first = await agent.submit("start", conversation_id="chat")
+            await asyncio.wait_for(started.wait(), 1)
+            await agent.submit("new input", run_id=first.run_id)
+            release.set()
             failed = await agent.wait(first.run_id, timeout=1)
             self.assertEqual(failed["state"], "failed")
             self.assertEqual(failed["recoveries"], 0)
+            self.assertEqual(failed["model_calls"], 1)
             second = await agent.submit("try again", conversation_id="chat")
             self.assertEqual((await agent.wait(second.run_id, timeout=1))["output"], "done")
 
